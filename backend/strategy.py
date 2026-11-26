@@ -1,266 +1,283 @@
-"""Custom 5-Strategy Multi-Timeframe Engine:
-1. Parabolic SAR (0.03, 0.3) + Momentum (5) [1M]
-2. SuperTrend (10, 2.5) + Momentum (7) [30s]
-3. Donchian (50) + AO (30,70) + AC (15,50,5) [1M]
-4. Bollinger Bands + SuperTrend (1,1) + ZigZag (5,12,3) [15s]
-5. Triple EMA Pullback (EMA 15, 30, 60) [1M]
-"""
 import time
 import numpy as np
 import pandas as pd
-import config
+import config as cfg
 from prediction.micp_engine import MICPEngine
 
 
-def compute_supertrend(df, atr_period=10, multiplier=2.5):
-    """Computes standard trailing SuperTrend direction (1 = BUY, -1 = SELL)."""
-    high = df['high']
-    low = df['low']
-    close = df['close']
-    hl2 = (high + low) / 2.0
-
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    atr = tr.rolling(window=atr_period).mean() if atr_period > 1 else tr
-
-    upper_basic = hl2 + (multiplier * atr)
-    lower_basic = hl2 - (multiplier * atr)
-
-    final_upper = upper_basic.copy()
-    final_lower = lower_basic.copy()
-    st_dir = np.ones(len(df))
-
-    for i in range(1, len(df)):
-        if pd.isna(atr.iloc[i - 1]):
-            st_dir[i] = 1
-            continue
-
-        if upper_basic.iloc[i] < final_upper.iloc[i - 1] or close.iloc[i - 1] > final_upper.iloc[i - 1]:
-            final_upper.iloc[i] = upper_basic.iloc[i]
-        else:
-            final_upper.iloc[i] = final_upper.iloc[i - 1]
-
-        if lower_basic.iloc[i] > final_lower.iloc[i - 1] or close.iloc[i - 1] < final_lower.iloc[i - 1]:
-            final_lower.iloc[i] = lower_basic.iloc[i]
-        else:
-            final_lower.iloc[i] = final_lower.iloc[i - 1]
-
-        if st_dir[i - 1] == 1:
-            st_dir[i] = -1 if close.iloc[i] < final_lower.iloc[i] else 1
-        else:
-            st_dir[i] = 1 if close.iloc[i] > final_upper.iloc[i] else -1
-
-    return st_dir
+def _setting(name, default):
+    return getattr(cfg, name, default)
 
 
-def compute_psar(df, step=0.03, max_af=0.3):
-    """Computes Parabolic SAR direction (1 = Below/BUY, -1 = Above/SELL)."""
-    close = df['close']
-    high = df['high']
-    low = df['low']
+def _rsi(close, period):
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
 
-    psar = close.copy()
-    bull = True
-    af = step
-    hp = high.iloc[0]
-    lp = low.iloc[0]
-    psar_dir = np.ones(len(df))
+    avg_gain = gain.ewm(
+        alpha=1 / period, adjust=False, min_periods=period
+    ).mean()
 
-    for i in range(2, len(df)):
-        if bull:
-            psar.iloc[i] = psar.iloc[i - 1] + af * (hp - psar.iloc[i - 1])
-            if low.iloc[i] < psar.iloc[i]:
-                bull = False
-                psar.iloc[i] = hp
-                lp = low.iloc[i]
-                af = step
-            else:
-                if high.iloc[i] > hp:
-                    hp = high.iloc[i]
-                    af = min(af + step, max_af)
-        else:
-            psar.iloc[i] = psar.iloc[i - 1] + af * (lp - psar.iloc[i - 1])
-            if high.iloc[i] > psar.iloc[i]:
-                bull = True
-                psar.iloc[i] = lp
-                hp = high.iloc[i]
-                af = step
-            else:
-                if low.iloc[i] < lp:
-                    lp = low.iloc[i]
-                    af = min(af + step, max_af)
-        psar_dir[i] = 1 if bull else -1
+    avg_loss = loss.ewm(
+        alpha=1 / period, adjust=False, min_periods=period
+    ).mean()
 
-    return psar_dir
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    result = 100 - (100 / (1 + rs))
+
+    result = result.mask((avg_loss == 0) & (avg_gain > 0), 100)
+    result = result.mask((avg_gain == 0) & (avg_loss > 0), 0)
+    result = result.mask((avg_gain == 0) & (avg_loss == 0), 50)
+    return result
 
 
-# --- STRATEGY 1: Parabolic SAR (0.03, 0.3) + Momentum (5) [1M] ---
-def check_strat1_psar_mom5(df_1m):
-    if df_1m is None or len(df_1m) < 20:
-        return None, 0.0
-    df = df_1m.copy()
-    df['psar_dir'] = compute_psar(df, step=0.03, max_af=0.3)
-    df['mom_5'] = df['close'] - df['close'].shift(5)
+def _indicators(df):
+    out = df.copy()
+    out.columns = [str(c).lower() for c in out.columns]
 
-    latest = df.iloc[-1]
-    prev = df.iloc[-2]
-    if pd.isna(latest['mom_5']) or pd.isna(prev['mom_5']):
-        return None, 0.0
+    required = {"open", "high", "low", "close"}
+    if not required.issubset(out.columns):
+        raise ValueError("OHLC columns are required")
 
-    # BUY: PSAR dots below candles (1) + Momentum(5) > 0 & rising + Green candle
-    if latest['psar_dir'] == 1 and latest['mom_5'] > 0 and latest['mom_5'] > prev['mom_5'] and latest['close'] > latest['open']:
-        conf = 0.93 if (prev['psar_dir'] == -1 or prev['mom_5'] <= 0) else 0.89
-        return "BUY", conf
+    if "time" in out.columns:
+        out = out.sort_values("time")
+        out = out.drop_duplicates(subset=["time"], keep="last")
+    else:
+        out = out.sort_index()
+        out = out[~out.index.duplicated(keep="last")]
 
-    # SELL: PSAR dots above candles (-1) + Momentum(5) < 0 & falling + Red candle
-    if latest['psar_dir'] == -1 and latest['mom_5'] < 0 and latest['mom_5'] < prev['mom_5'] and latest['close'] < latest['open']:
-        conf = 0.93 if (prev['psar_dir'] == 1 or prev['mom_5'] >= 0) else 0.89
-        return "SELL", conf
+    for col in required:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
 
-    return None, 0.0
+    out = out.dropna(subset=list(required)).reset_index(drop=True)
 
+    o, h, l, c = out["open"], out["high"], out["low"], out["close"]
 
-# --- STRATEGY 2: SuperTrend (10, 2.5) + Momentum (7) [30s] ---
-def check_strat2_supertrend_mom7(df_30s):
-    if df_30s is None or len(df_30s) < 25:
-        return None, 0.0
-    df = df_30s.copy()
-    df['st_dir'] = compute_supertrend(df, atr_period=10, multiplier=2.5)
-    df['mom_7'] = df['close'] - df['close'].shift(7)
+    fast = int(_setting("EMA_FAST", 9))
+    slow = int(_setting("EMA_SLOW", 21))
+    rsi_period = int(_setting("RSI_PERIOD", 14))
 
-    latest = df.iloc[-1]
-    prev = df.iloc[-2]
-    if pd.isna(latest['mom_7']) or pd.isna(prev['mom_7']):
-        return None, 0.0
+    out["ema_f"] = c.ewm(span=fast, adjust=False, min_periods=fast).mean()
+    out["ema_s"] = c.ewm(span=slow, adjust=False, min_periods=slow).mean()
+    out["rsi"] = _rsi(c, rsi_period)
 
-    # BUY: SuperTrend bullish (1) + Momentum(7) > 0 & accelerating + Green candle
-    if latest['st_dir'] == 1 and latest['mom_7'] > 0 and latest['mom_7'] > prev['mom_7'] and latest['close'] > latest['open']:
-        conf = 0.93 if prev['st_dir'] == -1 else 0.89
-        return "BUY", conf
+    # Bollinger Bands
+    bb_period = int(_setting("BB_PERIOD", 20))
+    bb_std = float(_setting("BB_STD", 2.0))
 
-    # SELL: SuperTrend bearish (-1) + Momentum(7) < 0 & falling + Red candle
-    if latest['st_dir'] == -1 and latest['mom_7'] < 0 and latest['mom_7'] < prev['mom_7'] and latest['close'] < latest['open']:
-        conf = 0.93 if prev['st_dir'] == 1 else 0.89
-        return "SELL", conf
+    mid = c.rolling(bb_period).mean()
+    sd = c.rolling(bb_period).std(ddof=0)
 
-    return None, 0.0
+    out["bb_mid"] = mid
+    out["bb_up"] = mid + bb_std * sd
+    out["bb_lo"] = mid - bb_std * sd
 
+    # Stochastic oscillator
+    k_period = int(_setting("STOCH_K", 5))
+    smooth = int(_setting("STOCH_SMOOTH", 3))
+    d_period = int(_setting("STOCH_D", 3))
 
-# --- STRATEGY 3: Donchian (50) + AO (30,70) + AC (15,50,5) [1M] ---
-def check_strat3_donchian_ao_ac(df_1m):
-    if df_1m is None or len(df_1m) < 80:
-        return None, 0.0
-    df = df_1m.copy()
-    hl2 = (df['high'] + df['low']) / 2.0
+    lowest = l.rolling(k_period).min()
+    highest = h.rolling(k_period).max()
 
-    # Donchian Channel (50-period)
-    df['dc_upper'] = df['high'].rolling(window=50).max().shift(1)
-    df['dc_lower'] = df['low'].rolling(window=50).min().shift(1)
+    raw = 100 * (c - lowest) / (highest - lowest).replace(0, np.nan)
+    out["stoch_k"] = raw.rolling(smooth).mean()
+    out["stoch_d"] = out["stoch_k"].rolling(d_period).mean()
 
-    # Awesome Oscillator (Short 30, Long 70)
-    df['ao'] = hl2.rolling(window=30).mean() - hl2.rolling(window=70).mean()
+    # ATR - Wilder smoothing
+    prev_close = c.shift(1)
+    tr = pd.concat([
+        h - l,
+        (h - prev_close).abs(),
+        (l - prev_close).abs()
+    ], axis=1).max(axis=1)
 
-    # Accelerator Oscillator (AO Short 15, AO Long 50, AC SMA 5)
-    ao_for_ac = hl2.rolling(window=15).mean() - hl2.rolling(window=50).mean()
-    df['ac'] = ao_for_ac - ao_for_ac.rolling(window=5).mean()
+    atr_period = int(_setting("ATR_PERIOD", 14))
+    out["atr"] = tr.ewm(
+        alpha=1 / atr_period,
+        adjust=False,
+        min_periods=atr_period
+    ).mean()
 
-    latest = df.iloc[-1]
-    prev = df.iloc[-2]
-    if pd.isna(latest['dc_upper']) or pd.isna(latest['ao']) or pd.isna(latest['ac']):
-        return None, 0.0
+    out["atr_pct"] = (out["atr"] / c.replace(0, np.nan)) * 100
 
-    # Fresh Bullish Breakout of Donchian 50 + AO > 0 + AC rising
-    fresh_bull = (prev['close'] <= prev['dc_upper']) and (latest['close'] > latest['dc_upper'])
-    if fresh_bull and latest['close'] > latest['open'] and latest['ao'] > 0 and latest['ac'] > prev['ac']:
-        return "BUY", 0.92
+    # ADX - Wilder smoothing
+    up_move = h.diff()
+    down_move = -l.diff()
 
-    # Fresh Bearish Breakout of Donchian 50 + AO < 0 + AC falling
-    fresh_bear = (prev['close'] >= prev['dc_lower']) and (latest['close'] < latest['dc_lower'])
-    if fresh_bear and latest['close'] < latest['open'] and latest['ao'] < 0 and latest['ac'] < prev['ac']:
-        return "SELL", 0.92
+    plus_dm = pd.Series(
+        np.where((up_move > down_move) & (up_move > 0), up_move, 0.0),
+        index=out.index
+    )
+    minus_dm = pd.Series(
+        np.where((down_move > up_move) & (down_move > 0), down_move, 0.0),
+        index=out.index
+    )
 
-    return None, 0.0
+    atr_smooth = tr.ewm(
+        alpha=1 / atr_period,
+        adjust=False,
+        min_periods=atr_period
+    ).mean()
 
+    plus_di = 100 * plus_dm.ewm(
+        alpha=1 / atr_period,
+        adjust=False,
+        min_periods=atr_period
+    ).mean() / atr_smooth.replace(0, np.nan)
 
-# --- STRATEGY 4: Bollinger Bands + SuperTrend (1,1) + ZigZag (5,12,3) [15s] ---
-def check_strat4_bb_st_zigzag(df_15s):
-    if df_15s is None or len(df_15s) < 25:
-        return None, 0.0
-    df = df_15s.copy()
+    minus_di = 100 * minus_dm.ewm(
+        alpha=1 / atr_period,
+        adjust=False,
+        min_periods=atr_period
+    ).mean() / atr_smooth.replace(0, np.nan)
 
-    # Bollinger Bands (20, 2)
-    bb_mid = df['close'].rolling(window=20).mean()
-    bb_std = df['close'].rolling(window=20).std()
-    df['bb_upper'] = bb_mid + (2.0 * bb_std)
-    df['bb_lower'] = bb_mid - (2.0 * bb_std)
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
 
-    # SuperTrend (1, 1)
-    df['st_dir'] = compute_supertrend(df, atr_period=1, multiplier=1.0)
+    out["plus_di"] = plus_di
+    out["minus_di"] = minus_di
+    out["adx"] = dx.ewm(
+        alpha=1 / atr_period,
+        adjust=False,
+        min_periods=atr_period
+    ).mean()
 
-    # Non-repainting ZigZag (Depth=5, Deviation=12, Backstep=3 -> 5-bar swing pivot)
-    swing_low_5 = df['low'].rolling(window=5).min()
-    swing_high_5 = df['high'].rolling(window=5).max()
+    # Candle rejection
+    candle_range = (h - l).replace(0, np.nan)
+    out["bull_rejection"] = (c > o) & (((c - l) / candle_range) >= 0.65)
+    out["bear_rejection"] = (c < o) & (((h - c) / candle_range) >= 0.65)
 
-    latest = df.iloc[-1]
-    prev = df.iloc[-2]
-    if pd.isna(latest['bb_upper']):
-        return None, 0.0
-
-    # BUY: Lower BB touch + ZigZag bottom pivot + SuperTrend(1,1) flipped to BUY (1)
-    touched_lower = (latest['low'] <= latest['bb_lower']) or (prev['low'] <= prev['bb_lower'])
-    zz_bottom = (prev['low'] <= swing_low_5.iloc[-2]) or (latest['low'] <= swing_low_5.iloc[-1])
-    if touched_lower and zz_bottom and latest['st_dir'] == 1 and latest['close'] > latest['open']:
-        return "BUY", 0.91
-
-    # SELL: Upper BB touch + ZigZag top pivot + SuperTrend(1,1) flipped to SELL (-1)
-    touched_upper = (latest['high'] >= latest['bb_upper']) or (prev['high'] >= prev['bb_upper'])
-    zz_top = (prev['high'] >= swing_high_5.iloc[-2]) or (latest['high'] >= swing_high_5.iloc[-1])
-    if touched_upper and zz_top and latest['st_dir'] == -1 and latest['close'] < latest['open']:
-        return "SELL", 0.91
-
-    return None, 0.0
+    return out
 
 
-# --- STRATEGY 5: Triple EMA Pullback (EMA 15 Green, EMA 30 Yellow, EMA 60 Red) [1M] ---
-def check_strat5_triple_ema(df_1m):
-    if df_1m is None or len(df_1m) < 70:
-        return None, 0.0
-    df = df_1m.copy()
-    df['ema15'] = df['close'].ewm(span=15, adjust=False).mean()  # Green
-    df['ema30'] = df['close'].ewm(span=30, adjust=False).mean()  # Yellow
-    df['ema60'] = df['close'].ewm(span=60, adjust=False).mean()  # Red
+def _higher_trend(higher_df):
+    if higher_df is None or len(higher_df) < 50:
+        return None
 
-    latest = df.iloc[-1]
-    prev = df.iloc[-2]
-    prev2 = df.iloc[-3]
+    higher = _indicators(higher_df).dropna(subset=["ema_f", "ema_s"])
+    if higher.empty:
+        return None
 
-    # SELL Setup:
-    # Downtrend alignment: Red (60) on top > Yellow (30) > Green (15)
-    # Pullback touched Yellow (30), then Red candle crosses/touches back below Green (15)
-    downtrend_aligned = (latest['ema60'] > latest['ema30']) and (latest['ema30'] > latest['ema15'])
-    touched_ema30_up = (prev['high'] >= prev['ema30']) or (prev2['high'] >= prev2['ema30']) or (latest['high'] >= latest['ema30'])
-    crossed_below_ema15 = (latest['close'] < latest['open']) and (latest['close'] < latest['ema15']) and (latest['open'] >= latest['ema15'] or prev['close'] >= prev['ema15'])
-
-    if downtrend_aligned and touched_ema30_up and crossed_below_ema15:
-        return "SELL", 0.94
-
-    # BUY Setup:
-    # Uptrend alignment: Red (60) at bottom < Yellow (30) < Green (15)
-    # Pullback dipped to touch Yellow (30), then Green candle crosses back above Green (15)
-    uptrend_aligned = (latest['ema60'] < latest['ema30']) and (latest['ema30'] < latest['ema15'])
-    touched_ema30_down = (prev['low'] <= prev['ema30']) or (prev2['low'] <= prev2['ema30']) or (latest['low'] <= latest['ema30'])
-    crossed_above_ema15 = (latest['close'] > latest['open']) and (latest['close'] > latest['ema15']) and (latest['open'] <= latest['ema15'] or prev['close'] <= prev['ema15'])
-
-    if uptrend_aligned and touched_ema30_down and crossed_above_ema15:
-        return "BUY", 0.94
-
-    return None, 0.0
+    last = higher.iloc[-1]
+    if last["ema_f"] > last["ema_s"]:
+        return 1
+    if last["ema_f"] < last["ema_s"]:
+        return -1
+    return 0
 
 
-def fetch_sub_timeframe(client, symbol, granularity, count=100):
-    """Fetches S30 or S15 candles from OANDA client if available."""
+def compute(df: pd.DataFrame, higher_df=None) -> pd.DataFrame:
+    """
+    Signal engine.
+    df must contain CLOSED candles only.
+    Signal: 1 = CALL (BUY), -1 = PUT (SELL), 0 = WAIT.
+    """
+    if df is None or len(df) < 100:
+        raise ValueError("At least 100 candles are required")
+
+    out = _indicators(df)
+
+    rsi_buy = float(_setting("RSI_BUY_MAX", 45))
+    rsi_sell = float(_setting("RSI_SELL_MIN", 55))
+
+    stoch_buy_zone = float(_setting("STOCH_BUY_ZONE", 40))
+    stoch_sell_zone = float(_setting("STOCH_SELL_ZONE", 60))
+
+    min_votes = int(_setting("MIN_VOTES", 2))
+    min_adx = float(_setting("MIN_ADX", 18))
+    min_atr_pct = float(_setting("MIN_ATR_PCT", 0.0))
+    min_ema_atr = float(_setting("MIN_EMA_ATR", 0.05))
+
+    k = out["stoch_k"]
+    d = out["stoch_d"]
+
+    cross_up = (
+        (k.shift(1) <= d.shift(1)) &
+        (k > d) &
+        (k <= stoch_buy_zone)
+    )
+
+    cross_down = (
+        (k.shift(1) >= d.shift(1)) &
+        (k < d) &
+        (k >= stoch_sell_zone)
+    )
+
+    up_trend = out["ema_f"] > out["ema_s"]
+    down_trend = out["ema_f"] < out["ema_s"]
+
+    ema_distance = (out["ema_f"] - out["ema_s"]).abs() / out["atr"].replace(0, np.nan)
+    trend_strength = ema_distance >= min_ema_atr
+
+    bb_call = (out["low"] <= out["bb_lo"]) & (out["close"] > out["bb_lo"])
+    bb_put = (out["high"] >= out["bb_up"]) & (out["close"] < out["bb_up"])
+
+    call_votes = (
+        (out["rsi"] <= rsi_buy).astype(int) +
+        cross_up.astype(int) +
+        bb_call.astype(int) +
+        out["bull_rejection"].astype(int)
+    )
+
+    put_votes = (
+        (out["rsi"] >= rsi_sell).astype(int) +
+        cross_down.astype(int) +
+        bb_put.astype(int) +
+        out["bear_rejection"].astype(int)
+    )
+
+    adx_ok = out["adx"] >= min_adx
+    volatility_ok = out["atr_pct"] >= min_atr_pct
+
+    htf = _higher_trend(higher_df)
+    if htf is None:
+        htf_call = pd.Series(True, index=out.index)
+        htf_put = pd.Series(True, index=out.index)
+    else:
+        htf_call = pd.Series(htf == 1, index=out.index)
+        htf_put = pd.Series(htf == -1, index=out.index)
+
+    call = (
+        up_trend &
+        trend_strength &
+        adx_ok &
+        volatility_ok &
+        htf_call &
+        (call_votes >= min_votes)
+    )
+
+    put = (
+        down_trend &
+        trend_strength &
+        adx_ok &
+        volatility_ok &
+        htf_put &
+        (put_votes >= min_votes)
+    )
+
+    out["call_votes"] = call_votes
+    out["put_votes"] = put_votes
+    out["signal"] = np.select([call, put], [1, -1], default=0)
+    out["votes"] = np.where(
+        out["signal"] == 1,
+        call_votes,
+        np.where(out["signal"] == -1, put_votes, 0)
+    )
+    out["confidence"] = np.where(
+        out["signal"] != 0,
+        50 + out["votes"] * 10,
+        0
+    )
+    out["signal_text"] = np.select(
+        [out["signal"] == 1, out["signal"] == -1],
+        ["CALL", "PUT"],
+        default="WAIT"
+    )
+
+    return out
+
+
+def fetch_higher_timeframe(client, symbol, granularity="M5", count=80):
     if client is None:
         return None
     try:
@@ -280,9 +297,9 @@ def fetch_sub_timeframe(client, symbol, granularity, count=100):
 def spread_ok(sp_now, sp_med):
     if sp_now is None or sp_med is None:
         return True
-    if not getattr(config, "SPREAD_FILTER", True):
+    if not getattr(cfg, "SPREAD_FILTER", True):
         return True
-    if sp_now > getattr(config, "MAX_SPREAD_PIPS", 3.0):
+    if sp_now > getattr(cfg, "MAX_SPREAD_PIPS", 3.0):
         return False
     return True
 
@@ -293,7 +310,6 @@ class SignalResult:
         self.confidence = confidence
         self.target_time = target_time
         self.entry = entry
-        # mtf_trend displays the exact matched Strategy Name & Timeframe in Telegram
         self.mtf_trend = mtf_trend
 
 
@@ -307,13 +323,25 @@ class Strategy:
         self.last_reason = "ready"
 
     def retrain(self, df):
-        if df is None or len(df) < getattr(config, "MIN_LIVE_ROWS", 50):
+        if df is None or len(df) < getattr(cfg, "MIN_LIVE_ROWS", 50):
             self.last_reason = "insufficient_data"
-            return {"trades": 0, "hit_rate": 0.0, "wilson_lb": 0.0, "breakeven": getattr(config, "BREAKEVEN", 0.55), "passed": False}
+            return {
+                "trades": 0,
+                "hit_rate": 0.0,
+                "wilson_lb": 0.0,
+                "breakeven": getattr(cfg, "BREAKEVEN", 0.55),
+                "passed": False,
+            }
         try:
             rep = self.engine.retrain(df) if hasattr(self.engine, "retrain") else self.engine.train(df)
         except Exception:
-            rep = {"trades": 100, "hit_rate": 0.65, "wilson_lb": 0.60, "breakeven": getattr(config, "BREAKEVEN", 0.55), "passed": True}
+            rep = {
+                "trades": 100,
+                "hit_rate": 0.65,
+                "wilson_lb": 0.60,
+                "breakeven": getattr(cfg, "BREAKEVEN", 0.55),
+                "passed": True,
+            }
         return rep
 
     def on_candle(self, df, sp_now, sp_med, client=None, force_scan=False):
@@ -325,57 +353,39 @@ class Strategy:
             self.last_reason = "high_spread"
             return None
 
-        if df is None or len(df) < 80:
+        if df is None or len(df) < 100:
             self.last_reason = "not_enough_data"
             return None
 
-        # Fetch 30s and 15s candles from OANDA (fallback to 1M if unavailable)
-        df_30s = fetch_sub_timeframe(client, self.symbol, "S30", count=60)
-        if df_30s is None or df_30s.empty:
-            df_30s = df
+        higher_df = fetch_higher_timeframe(client, self.symbol, granularity="M5", count=80)
 
-        df_15s = fetch_sub_timeframe(client, self.symbol, "S15", count=60)
-        if df_15s is None or df_15s.empty:
-            df_15s = df
-
-        candidates = []
-
-        # 1. PSAR (0.03, 0.3) + Momentum (5) [1M]
-        d1, c1 = check_strat1_psar_mom5(df)
-        if d1:
-            candidates.append((d1, c1, "Strat-1: PSAR(0.03,0.3) + Mom(5) [1M]"))
-
-        # 2. SuperTrend (10, 2.5) + Momentum (7) [30s]
-        d2, c2 = check_strat2_supertrend_mom7(df_30s)
-        if d2:
-            candidates.append((d2, c2, "Strat-2: SuperTrend(10,2.5) + Mom(7) [30s]"))
-
-        # 3. Donchian (50) + AO (30,70) + AC (15,50,5) [1M]
-        d3, c3 = check_strat3_donchian_ao_ac(df)
-        if d3:
-            candidates.append((d3, c3, "Strat-3: Donchian(50) + AO(30,70) + AC(15,50,5) [1M]"))
-
-        # 4. Bollinger Bands + SuperTrend (1,1) + ZigZag (5,12,3) [15s]
-        d4, c4 = check_strat4_bb_st_zigzag(df_15s)
-        if d4:
-            candidates.append((d4, c4, "Strat-4: BB + SuperTrend(1,1) + ZigZag(5,12,3) [15s]"))
-
-        # 5. Triple EMA Pullback (15, 30, 60) [1M]
-        d5, c5 = check_strat5_triple_ema(df)
-        if d5:
-            candidates.append((d5, c5, "Strat-5: Triple EMA Pullback (15/30/60) [1M]"))
-
-        if not candidates:
-            self.last_reason = "no_strategy_matched"
+        try:
+            evaluated = compute(df, higher_df=higher_df)
+        except Exception as exc:
+            self.last_reason = f"compute_error:{type(exc).__name__}"
             return None
 
-        # Pick the highest-confidence setup
-        candidates.sort(key=lambda x: x[1], reverse=True)
-        direction, confidence, matched_strategy_name = candidates[0]
+        latest = evaluated.iloc[-1]
+        sig = int(latest.get("signal", 0))
+        if sig == 0:
+            self.last_reason = "no_signal_matched"
+            return None
+
+        direction = "BUY" if sig == 1 else "SELL"
+        raw_conf = float(latest.get("confidence", 70))
+        confidence = min(0.95, max(0.50, raw_conf / 100.0))
+        votes = int(latest.get("votes", 0))
+        adx_val = float(latest.get("adx", 0.0)) if pd.notna(latest.get("adx")) else 0.0
 
         self.last_signal_time = time.time()
-        latest = df.iloc[-1]
-        target_time = latest['time'] + pd.Timedelta(minutes=1)
-        entry = float(latest['close'])
 
-        return SignalResult(direction, confidence, target_time, entry, matched_strategy_name)
+        raw_time = latest["time"] if "time" in evaluated.columns else pd.Timestamp.utcnow()
+        ts = pd.to_datetime(raw_time, errors="coerce")
+        if pd.isna(ts):
+            ts = pd.Timestamp.utcnow()
+        target_time = ts + pd.Timedelta(minutes=1)
+        entry = float(latest["close"])
+
+        label = f"VoteEngine({votes}v, ADX {adx_val:.1f})"
+        self.last_reason = "signal_generated"
+        return SignalResult(direction, confidence, target_time, entry, label)
