@@ -1,6 +1,14 @@
 """Saari settings yahin hain. Secrets hamesha environment variables se aayen, kabhi GitHub par push na karein."""
 import os
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 # ---- OANDA (sirf PRACTICE/demo account) -----------------------------------
 OANDA_API_KEY = os.getenv("OANDA_API_KEY", "") or os.getenv("OANDA_TOKEN", "")
 OANDA_ACCOUNT_ID = os.getenv("OANDA_ACCOUNT_ID", "")
@@ -53,3 +61,35 @@ SPREAD_MULT = float(os.getenv("SPREAD_MULT", "2.5"))    # abhi ka spread <= 2.5 
 KILL_SWITCH_MIN_TRADES = 100
 COOLDOWN_CANDLES = 2
 DB_PATH = os.getenv("DB_PATH", "signals.db")
+
+# ---- Advanced Strategy V2 --------------------------------------------------
+EMA_FAST = int(os.getenv("EMA_FAST", "9"))
+EMA_SLOW = int(os.getenv("EMA_SLOW", "21"))
+
+RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
+RSI_BUY_MAX = float(os.getenv("RSI_BUY_MAX", "45"))
+RSI_SELL_MIN = float(os.getenv("RSI_SELL_MIN", "55"))
+
+BB_PERIOD = int(os.getenv("BB_PERIOD", "20"))
+BB_STD = float(os.getenv("BB_STD", "2.0"))
+
+STOCH_K = int(os.getenv("STOCH_K", "5"))
+STOCH_SMOOTH = int(os.getenv("STOCH_SMOOTH", "3"))
+STOCH_D = int(os.getenv("STOCH_D", "3"))
+
+STOCH_BUY_ZONE = float(os.getenv("STOCH_BUY_ZONE", "40"))
+STOCH_SELL_ZONE = float(os.getenv("STOCH_SELL_ZONE", "60"))
+
+ATR_PERIOD = int(os.getenv("ATR_PERIOD", "14"))
+MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.0"))
+
+MIN_ADX = float(os.getenv("MIN_ADX", "18"))
+MIN_EMA_ATR = float(os.getenv("MIN_EMA_ATR", "0.05"))
+
+MIN_VOTES = int(os.getenv("MIN_VOTES", "2"))
+
+CANDLE_DURATION_SEC = int(os.getenv("CANDLE_DURATION_SEC", "60"))
+
+# Optional higher timeframe filter
+USE_HIGHER_TIMEFRAME = _env_bool("USE_HIGHER_TIMEFRAME", True)
+HIGHER_TIMEFRAME = os.getenv("HIGHER_TIMEFRAME", "5m")
